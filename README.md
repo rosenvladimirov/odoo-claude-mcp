@@ -4,7 +4,7 @@
 
 **Production-grade Model Context Protocol (MCP) server suite for Odoo ERP**
 
-**Odoo MCP server for Claude Code and Claude.ai** — turn any **self-hosted Odoo** instance (15 → 19) into an **AI assistant** via the **Model Context Protocol**. 197+ tools, multi-tenant, **Bulgaria localization** (НАП, ДДС, ЕИК) included.
+**Odoo MCP server for Claude Code and Claude.ai** — turn any **self-hosted Odoo** instance (15 → 19) into an **AI assistant** via the **Model Context Protocol**. 200+ tools, multi-tenant, **Bulgaria localization** (НАП, ДДС, ЕИК) included.
 
 _Connect Claude, Claude Code, and any MCP-compatible client to Odoo, GitHub, filesystem, Portainer, Teams, and more — through a unified, authenticated gateway._
 
@@ -129,7 +129,7 @@ cp claude-terminal/.mcp.json ~/.config/claude-code/mcp.json
 |---|---|---|---|
 | **Auth** | Per-call password | Single shared token | ✅ Bearer + per-user profiles + OAuth |
 | **Multi-tenant** | ❌ One DB per process | ⚠️ Single connection | ✅ N tenants per stack |
-| **Tools available** | ~6 RPC verbs | 20–40 | ✅ **197+** (92 native + 105 proxied) |
+| **Tools available** | ~6 RPC verbs | 20–40 | ✅ **200+** (100+ native + 105 proxied) |
 | **Memory / context layer** | ❌ | ❌ | ✅ Qdrant vector + Ollama embeddings, per-user + shared |
 | **Skills / orchestration** | ❌ | ❌ | ✅ `ai.skill` records + memory packs |
 | **Web terminal in browser** | ❌ | ❌ | ✅ xterm.js + tmux + Claude Code |
@@ -210,7 +210,7 @@ flowchart TD
 
 ### Core: `odoo-rpc-mcp`
 
-The flagship MCP server. **197+ MCP tools** (92 native + 105 proxied across Portainer, GitHub, Teams, EE, OCA, filesystem) covering every aspect of Odoo development and operations.
+The flagship MCP server. **200+ MCP tools** (100+ native + 105 proxied across Portainer, GitHub, Teams, EE, OCA, filesystem) covering every aspect of Odoo development and operations.
 
 **Capabilities:**
 
@@ -518,6 +518,16 @@ Pre-packaged NSIS installer (`packaging/windows/`) produced automatically via Gi
 ---
 
 ## 🔐 Security
+
+### Permission model — access control lives in Odoo, not in the MCP
+
+Every Odoo operation runs **as a real, authenticated Odoo user** (the login / API key configured for that connection). The MCP server does **not** add a parallel permission layer or a superuser bypass — Odoo's own **access rights (ACL), record rules, and audit log are the source of truth**. If a user can't read or write a record in the Odoo UI, the MCP can't either.
+
+- **Delegated authorization** — the MCP never exceeds the connected Odoo user's privileges; all CRUD is subject to native ACLs and record rules.
+- **Per-connection read-only flags** — infrastructure tools (Portainer, filestore) can be pinned read-only independently of Odoo.
+- **Full traceability** — because calls execute as a real user, every write lands in Odoo's own change log / mail thread.
+
+> Fine-grained, MCP-side role & elevation gating (read-only vs. write vs. destructive, with re-challenge) is part of the **3.x track** (preview) — see the **Two Tracks** section below. On the stable **2.0** track, authorization is delegated to Odoo as described above.
 
 - **No credentials in code** — all secrets via environment variables or Kubernetes secrets
 - **Token-based MCP auth** — no shared passwords
