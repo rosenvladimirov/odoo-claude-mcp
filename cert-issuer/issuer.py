@@ -200,6 +200,12 @@ class Issuer:
         names = _names_of_csr(csr)
         if not names:
             raise Refused(422, "CSR has no DNS names")
+        # Let's Encrypt отказва поръчка, в която име е покрито от wildcard в
+        # същата поръчка (malformed, 29.10.2026) — отказваме тук, без да харчим опит.
+        redundant = [n for n in names if not n.startswith("*.")
+                     and any(_covered(n, [w]) for w in names if w.startswith("*."))]
+        if redundant:
+            raise Refused(422, "names already covered by a wildcard in the same CSR: " + ", ".join(redundant))
 
         with self._lock:
             reg = self._load()
@@ -278,7 +284,7 @@ def lego_acme(csr_pem: bytes) -> bytes:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
             log.error("lego failed: %s", r.stderr[-2000:])
-            raise Refused(502, "ACME failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+            raise Refused(502, "ACME failed: " + " ".join((r.stderr.strip().splitlines() or ["?"])[-1].split())[-700:])
         certs = sorted((data / "certificates").glob("*.crt"), key=lambda p: p.stat().st_mtime)
         certs = [c for c in certs if not c.name.endswith(".issuer.crt")]
         if not certs:

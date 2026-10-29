@@ -212,6 +212,15 @@ def test_the_csr_built_by_the_apk_is_accepted(env):
     pem = (Path(__file__).parent / "fixtures" / "apk_csr.pem").read_text()
     csr = x509.load_pem_x509_csr(pem.encode())
     assert csr.is_signature_valid
-    assert m._names_of_csr(csr) == ["bluecash." + BASE, "*." + BASE]
+    assert m._names_of_csr(csr) == ["bluecash." + BASE, BASE]
     r = iss.sign(secret, pem)
     assert r["cached"] is False and ca.calls == 1
+
+
+def test_a_name_covered_by_a_wildcard_in_the_same_csr_is_refused_before_acme(env):
+    """Let's Encrypt: „redundant with a wildcard domain in the same request“ (staging, 29.10.2026)."""
+    iss, ca, _, secret, _ = env
+    with pytest.raises(m.Refused) as e:
+        iss.sign(secret, make_csr(["bluecash." + BASE, "*." + BASE])[0])
+    assert e.value.status == 422 and "bluecash." + BASE in e.value.detail and ca.calls == 0
+    assert iss.sign(secret, make_csr([BASE, "*." + BASE])[0])["cached"] is False  # различни нива — може
