@@ -284,10 +284,10 @@ services:
     labels:
       - "com.blconsulting.service=centrifugo"
 
-  # ─── cert-issuer (сертификатите на касите — ADR erpnet-kasi-fleet/0005) ─
-  # Let's Encrypt DNS-01 за частните имена `*.<каса>.<клиент>.erpnet.mcpworks.net`.
-  # Само тук живее токенът за DNS на mcpworks.net. Без порт навън: касите идват
-  # през тунела на Cloudflare (cloudflare-net) зад Access. ACME_SERVER е staging,
+  # ─── cert-issuer (сертификатът на машините — ADR erpnet-kasi-fleet/0005) ─
+  # Един Let's Encrypt `*.erpnet.mcpworks.net` (DNS-01, без запис с адрес); сървърът
+  # го подновява, машините го дърпат през тунела на mcpworks.net, всяко теглене се
+  # записва. Само тук живее токенът за DNS. Без порт навън. ACME_SERVER е staging,
   # докато изрично не се смени на production.
   cert-issuer:
     build:
@@ -301,7 +301,7 @@ services:
       - CLOUDFLARE_DNS_API_TOKEN=${CERT_ISSUER_CF_DNS_TOKEN:-}
       - ACME_EMAIL=${CERT_ISSUER_ACME_EMAIL:-}
       - ACME_SERVER=${CERT_ISSUER_ACME_SERVER:-https://acme-staging-v02.api.letsencrypt.org/directory}
-      - ALLOWED_SUFFIX=.erpnet.mcpworks.net
+      - CERT_DOMAIN=*.erpnet.mcpworks.net
     volumes:
       - cert-issuer-data:/data
     labels:

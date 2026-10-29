@@ -1,41 +1,42 @@
-# cert-issuer — сертификатите на касите
+# cert-issuer — сертификатът на машините в магазините
 
-Решение: ADR erpnet-kasi-fleet/0005 (`claude.ai/specs/erpnet-kasi-fleet/adr/`).
+Решение: ADR erpnet-kasi-fleet/0005 (`claude.ai/specs/erpnet-kasi-fleet/adr/`), Росен 29.10.2026.
 
-Касата (проксито Odoo.ErpNet.FP) носи CSR от устройство в магазина и получава
-сертификат от Let's Encrypt за частните имена на касата. Ключът на устройството не
-идва тук — само CSR-ът. Токенът за DNS на `mcpworks.net` е само тук.
+Един сертификат за всички: **`*.erpnet.mcpworks.net`** от Let's Encrypt (DNS-01, без
+запис с адрес). В публичните дневници (Certificate Transparency) се вижда само той —
+без имена на клиенти, устройства или IP. Сървърът сам го издава и подновява (под 30
+дни); машините (проксито на касата) винаги го **дърпат** оттук през тунела на
+mcpworks.net и го слагат пред устройствата си (`bluecash-baramski.erpnet.mcpworks.net`
+→ BlueCash в LAN). Токенът за DNS е само тук.
 
 ```
-устройство (APK) ──CSR──▶ касата ──POST /v1/sign (Bearer <тайната на касата>)──▶ cert-issuer
-                                                                          │ lego --csr, DNS-01
-устройство ◀──верига── касата ◀───────────────────────────────── {chain, notAfter, cached}
+cert-issuer ──lego DNS-01──▶ Let's Encrypt
+     ▲  GET /v1/cert (Bearer <тайната на машината>)  → chain + key
+     └── проксито на касата ── през тунела на mcpworks.net (зад Access)
 ```
 
-## Какво подписва
+## Контрол
 
-- Само имена на касата: `<каса>.<клиент>.erpnet.mcpworks.net`, `*.<каса>.…` и
-  устройство едно ниво под тях (`bluecash.<каса>.…`).
-- Ключ EC P-256/P-384 или RSA ≥ 2048; подписът на CSR-а се проверява.
-- Кеш: същият ключ и имена с > 30 дни → старият сертификат, без Let's Encrypt.
-- До 5 издавания на каса за 7 дни (лимитът на LE е 50 на седмица за `mcpworks.net`).
+- Всяка машина е с тайна (`add-till`); пази се само sha256.
+- Всяко теглене се записва: машина, кога, адрес (`CF-Connecting-IP`), сериен номер.
+- `GET /` — таблица кой кога е теглил и дали има текущия сертификат; само за човек,
+  пуснат от Cloudflare Access (`Cf-Access-Authenticated-User-Email`).
+- `remove-till` спира машината веднага.
 
 ## Пускане
 
 ```
-CERT_ISSUER_CF_DNS_TOKEN=…   # Cloudflare токен: Zone → Zone → Read + Zone → DNS → Edit, само за зоната mcpworks.net
+CERT_ISSUER_CF_DNS_TOKEN=…   # Cloudflare токен: Zone → Zone → Read + Zone → DNS → Edit, само за mcpworks.net
 CERT_ISSUER_ACME_EMAIL=…
 # staging по подразбиране; production — изрично:
 CERT_ISSUER_ACME_SERVER=https://acme-v02.api.letsencrypt.org/directory
 docker compose up -d cert-issuer
 ```
 
-Касите:
-
 ```
-docker exec cert-issuer python /app/issuer.py add-till baramski/kasa1   # тайната се печата веднъж → в кода EFP1. (поле crt)
-docker exec cert-issuer python /app/issuer.py rotate-till baramski/kasa1
+docker exec cert-issuer python /app/issuer.py add-till baramski/kasa1   # тайната се печата веднъж
 docker exec cert-issuer python /app/issuer.py remove-till baramski/kasa1
+docker exec cert-issuer python /app/issuer.py pulls
 ```
 
 ## Тестове
@@ -43,7 +44,3 @@ docker exec cert-issuer python /app/issuer.py remove-till baramski/kasa1
 ```
 python3 -m pytest -q cert-issuer/tests
 ```
-
-Let's Encrypt е подменен с местен CA; `tests/fixtures/apk_csr.pem` е CSR, сглобен
-от APK-то (BlueCash.PluClient 1.0.9, `Pkcs10.kt`) — проверява, че двете страни
-говорят един формат.

@@ -1,8 +1,11 @@
-"""Политиката на сертификатния сървър — без Let's Encrypt (подменен с местен CA)."""
+"""cert-issuer: един `*.erpnet.mcpworks.net`, сървърът го държи, машините го дърпат, всяко теглене се записва.
+
+Let's Encrypt е подменен с местен CA (`FakeACME`)."""
 
 import json
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -12,51 +15,41 @@ from pathlib import Path
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import issuer as m  # noqa: E402
 
-BASE = "kasa1.baramski.erpnet.mcpworks.net"
+WILD = "*.erpnet.mcpworks.net"
 
 
-class FakeCA:
-    """Подписва CSR-а с местен корен — на мястото на lego/Let's Encrypt."""
-
+class FakeACME:
     def __init__(self, days=90):
-        self.key = ec.generate_private_key(ec.SECP256R1())
-        self.name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test CA")])
         self.days = days
-        self.calls = 0
-        self.other_key = None  # за грешка: сертификат за чужд ключ
+        self.calls = []
+        self.wrong_name = None
+        self.ca = ec.generate_private_key(ec.SECP256R1())
 
-    def __call__(self, csr_pem: bytes) -> bytes:
-        self.calls += 1
-        csr = x509.load_pem_x509_csr(csr_pem)
+    def __call__(self, domain):
+        self.calls.append(domain)
+        key = ec.generate_private_key(ec.SECP256R1())
         now = datetime.now(timezone.utc)
-        pub = self.other_key.public_key() if self.other_key else csr.public_key()
         cert = (x509.CertificateBuilder()
-                .subject_name(csr.subject).issuer_name(self.name).public_key(pub)
-                .serial_number(x509.random_serial_number())
-                .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=self.days))
-                .add_extension(csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value, False)
-                .sign(self.key, hashes.SHA256()))
-        return cert.public_bytes(serialization.Encoding.PEM)
-
-
-def make_csr(names, key=None):
-    key = key or ec.generate_private_key(ec.SECP256R1())
-    csr = (x509.CertificateSigningRequestBuilder()
-           .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])]))
-           .add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in names]), False)
-           .sign(key, hashes.SHA256()))
-    return csr.public_bytes(serialization.Encoding.PEM).decode(), key
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain)]))
+                .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "fake")]))
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now).not_valid_after(now + timedelta(days=self.days))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(self.wrong_name or domain)]), False)
+                .sign(self.ca, hashes.SHA256()))
+        return (cert.public_bytes(serialization.Encoding.PEM),
+                key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                  serialization.NoEncryption()))
 
 
 class Clock:
     def __init__(self):
-        self.t = datetime.now(timezone.utc).timestamp()
+        self.t = time.time()
 
     def __call__(self):
         return self.t
@@ -64,163 +57,112 @@ class Clock:
 
 @pytest.fixture
 def env(tmp_path):
-    ca, clock = FakeCA(), Clock()
-    iss = m.Issuer(tmp_path, ca, now=clock)
-    secret = iss.add_till("baramski/kasa1")
-    other = iss.add_till("packit/kasa1")
-    return iss, ca, clock, secret, other
+    acme, clock = FakeACME(), Clock()
+    iss = m.Issuer(tmp_path, acme, now=clock)
+    s1 = iss.add_till("baramski/kasa1")
+    s2 = iss.add_till("packit/kasa1")
+    return iss, acme, clock, s1, s2
 
 
-def test_registry_keeps_only_the_hash_and_the_fleet_names(env, tmp_path):
-    iss, _, _, secret, _ = env
+def test_only_the_hash_of_the_secret_is_kept(env, tmp_path):
+    iss, _, _, s1, _ = env
     raw = (tmp_path / "registry.json").read_text()
-    assert secret not in raw
-    assert json.loads(raw)["tills"]["baramski/kasa1"]["names"] == [BASE, "*." + BASE]
-    assert oct((tmp_path / "registry.json").stat().st_mode)[-3:] == "600"
+    assert s1 not in raw and oct((tmp_path / "registry.json").stat().st_mode)[-3:] == "600"
 
 
-def test_signs_the_device_names_then_serves_from_cache(env):
-    iss, ca, _, secret, _ = env
-    csr, key = make_csr(["*." + BASE])
-    r1 = iss.sign(secret, csr)
-    assert r1["cached"] is False and ca.calls == 1
-    leaf = x509.load_pem_x509_certificate(r1["chain"].encode())
-    assert leaf.public_key().public_numbers() == key.public_key().public_numbers()
-    r2 = iss.sign(secret, csr)
-    assert r2 == {**r1, "cached": True} and ca.calls == 1
+def test_one_certificate_for_every_machine(env, tmp_path):
+    iss, acme, _, s1, s2 = env
+    assert iss.ensure() is True
+    a, b = iss.for_till(s1, "1.2.3.4"), iss.for_till(s2, "5.6.7.8")
+    assert a[0] == b[0] == 200 and a[1] == b[1] and acme.calls == [WILD]
+    leaf = x509.load_pem_x509_certificate(a[1]["chain"].encode())
+    assert leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [WILD]
+    assert a[1]["key"].startswith("-----BEGIN PRIVATE KEY-----")
+    assert oct((tmp_path / "certs" / "wildcard.key").stat().st_mode)[-3:] == "600"
 
 
-def test_a_till_cannot_get_names_of_another_till(env):
-    iss, ca, _, _, other = env
-    csr, _ = make_csr(["*." + BASE])
-    with pytest.raises(m.Refused) as e:
-        iss.sign(other, csr)
-    assert e.value.status == 403 and ca.calls == 0
+def test_every_pull_is_recorded(env):
+    iss, _, clock, s1, _ = env
+    iss.ensure()
+    serial = iss.current()["serial"]
+    iss.for_till(s1, "10.0.0.5")
+    clock.t += 3600
+    iss.for_till(s1, "10.0.0.6")
+    o = iss.overview()
+    assert [(p["till"], p["address"], p["serial"]) for p in o["pulls"]] == [
+        ("baramski/kasa1", "10.0.0.5", serial), ("baramski/kasa1", "10.0.0.6", serial)]
+    assert o["machines"]["baramski/kasa1"]["last_address"] == "10.0.0.6"
+    assert o["machines"]["packit/kasa1"]["last_pull"] is None
+    assert "kasa1" in iss.overview_html() and "never" in iss.overview_html()
 
 
-def test_a_name_outside_the_list_is_refused_even_with_good_ones(env):
-    iss, ca, _, secret, _ = env
-    csr, _ = make_csr([BASE, "mcpworks.net"])
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, csr)
-    assert e.value.status == 403 and "mcpworks.net" in e.value.detail and ca.calls == 0
+def test_unknown_or_removed_machine_gets_nothing_and_is_not_recorded(env):
+    iss, _, _, s1, _ = env
+    iss.ensure()
+    assert iss.for_till("nope")[0] == 401
+    iss.remove_till("baramski/kasa1")
+    assert iss.for_till(s1)[0] == 401
+    assert iss.overview()["pulls"] == []
 
 
-def test_unknown_secret_is_401(env):
-    iss, ca, _, _, _ = env
-    csr, _ = make_csr([BASE])
-    with pytest.raises(m.Refused) as e:
-        iss.sign("nope", csr)
-    assert e.value.status == 401 and ca.calls == 0
+def test_no_certificate_yet_is_503_and_starts_issuing(env):
+    iss, acme, _, s1, _ = env
+    st, body = iss.for_till(s1)
+    assert st == 503 and "key" not in body
+    for _ in range(100):
+        if iss.current():
+            break
+        time.sleep(0.02)
+    assert acme.calls == [WILD] and iss.for_till(s1)[0] == 200
 
 
-def test_tampered_csr_and_weak_key_are_refused(env):
-    iss, ca, _, secret, _ = env
-    csr, _ = make_csr([BASE])
-    der = bytearray(x509.load_pem_x509_csr(csr.encode()).public_bytes(serialization.Encoding.DER))
-    der[-5] ^= 0xFF  # подписът
-    bad = x509.load_der_x509_csr(bytes(der)).public_bytes(serialization.Encoding.PEM).decode()
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, bad)
-    assert e.value.status == 422
-    weak, _ = make_csr([BASE], key=rsa.generate_private_key(public_exponent=65537, key_size=1024))
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, weak)
-    assert e.value.status == 422 and ca.calls == 0
+def test_renewed_only_when_30_days_or_less_are_left(env):
+    iss, acme, clock, *_ = env
+    assert iss.ensure() is True
+    assert iss.ensure() is False
+    clock.t += 59 * 86400
+    assert iss.ensure() is False
+    clock.t += 86400 + 1
+    assert iss.ensure() is True and acme.calls == [WILD, WILD]
 
 
-def test_renews_when_less_than_30_days_are_left(env):
-    iss, ca, clock, secret, _ = env
-    csr, _ = make_csr([BASE])
-    iss.sign(secret, csr)
-    clock.t += 61 * 86400  # 90 − 61 = 29 дни
-    assert iss.sign(secret, csr)["cached"] is False and ca.calls == 2
+def test_a_certificate_for_another_name_is_not_stored(env):
+    iss, acme, *_ = env
+    acme.wrong_name = "*.evil.example"
+    with pytest.raises(RuntimeError):
+        iss.ensure()
+    assert iss.current() is None
 
 
-def test_at_most_five_certificates_a_week(env):
-    iss, ca, clock, secret, _ = env
-    for _ in range(m.MAX_ISSUES_PER_WEEK):
-        iss.sign(secret, make_csr([BASE])[0])  # нов ключ всеки път — без кеш
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, make_csr([BASE])[0])
-    assert e.value.status == 429 and ca.calls == m.MAX_ISSUES_PER_WEEK
-    clock.t += 7 * 86400 + 1
-    iss.sign(secret, make_csr([BASE])[0])
-    assert ca.calls == m.MAX_ISSUES_PER_WEEK + 1
-
-
-def test_a_certificate_for_another_key_is_not_handed_out(env):
-    iss, ca, _, secret, _ = env
-    ca.other_key = ec.generate_private_key(ec.SECP256R1())
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, make_csr([BASE])[0])
-    assert e.value.status == 502
-
-
-def test_removed_till_is_locked_out(env):
-    iss, _, _, secret, _ = env
-    assert iss.remove_till("baramski/kasa1")
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, make_csr([BASE])[0])
-    assert e.value.status == 401
-
-
-def test_bad_till_name():
+def test_bad_machine_name():
     with pytest.raises(ValueError):
-        m.Issuer.__new__(m.Issuer)._split("Baramski/kasa 1")
+        m.Issuer._check_name("Baramski/kasa 1")
 
 
-def test_http(env):
-    iss, ca, _, secret, _ = env
+def test_http(env, monkeypatch):
+    iss, _, _, s1, _ = env
+    iss.ensure()
     srv = ThreadingHTTPServer(("127.0.0.1", 0), m.make_handler(iss))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_port}"
 
-    def post(body, token=None):
-        req = urllib.request.Request(url + "/v1/sign", data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              **({"Authorization": "Bearer " + token} if token else {})})
+    def get(path, headers=None):
+        req = urllib.request.Request(url + path, headers=headers or {})
         try:
             with urllib.request.urlopen(req) as r:
-                return r.status, json.loads(r.read())
+                return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            return e.code, e.read()
 
     try:
-        assert post({"csr": "x"})[0] == 401
-        assert post({"nope": 1}, secret)[0] == 422
-        st, body = post({"csr": make_csr([BASE])[0]}, secret)
-        assert st == 200 and body["chain"].startswith("-----BEGIN CERTIFICATE-----") and ca.calls == 1
-        with urllib.request.urlopen(url + "/healthz") as r:
-            assert json.loads(r.read()) == {"ok": True}
+        assert get("/v1/cert")[0] == 401
+        assert get("/v1/cert", {"Authorization": "Bearer nope"})[0] == 401
+        st, body = get("/v1/cert", {"Authorization": "Bearer " + s1, "CF-Connecting-IP": "203.0.113.7"})
+        assert st == 200 and json.loads(body)["names"] == [WILD]
+        assert iss.overview()["pulls"][-1]["address"] == "203.0.113.7"
+        assert get("/")[0] == 403 and get("/v1/overview")[0] == 403
+        st, body = get("/", {"Cf-Access-Authenticated-User-Email": "rosen@example.com"})
+        assert st == 200 and b"baramski/kasa1" in body
+        assert get("/healthz") == (200, b'{"ok": true}')
     finally:
         srv.shutdown()
-
-
-def test_a_device_under_the_till_wildcard_is_allowed_one_level_only(env):
-    iss, ca, _, secret, _ = env
-    assert iss.sign(secret, make_csr(["bluecash." + BASE])[0])["cached"] is False
-    for bad in ["a.bluecash." + BASE, "*.bluecash." + BASE, "bluecash.kasa2.baramski.erpnet.mcpworks.net"]:
-        with pytest.raises(m.Refused) as e:
-            iss.sign(secret, make_csr([bad])[0])
-        assert e.value.status == 403, bad
-
-
-def test_the_csr_built_by_the_apk_is_accepted(env):
-    """Ръчно сглобеният CSR на APK-то (Pkcs10.kt, 1.0.9) — същият формат, който касата носи."""
-    iss, ca, _, secret, _ = env
-    pem = (Path(__file__).parent / "fixtures" / "apk_csr.pem").read_text()
-    csr = x509.load_pem_x509_csr(pem.encode())
-    assert csr.is_signature_valid
-    assert m._names_of_csr(csr) == ["bluecash." + BASE, BASE]
-    r = iss.sign(secret, pem)
-    assert r["cached"] is False and ca.calls == 1
-
-
-def test_a_name_covered_by_a_wildcard_in_the_same_csr_is_refused_before_acme(env):
-    """Let's Encrypt: „redundant with a wildcard domain in the same request“ (staging, 29.10.2026)."""
-    iss, ca, _, secret, _ = env
-    with pytest.raises(m.Refused) as e:
-        iss.sign(secret, make_csr(["bluecash." + BASE, "*." + BASE])[0])
-    assert e.value.status == 422 and "bluecash." + BASE in e.value.detail and ca.calls == 0
-    assert iss.sign(secret, make_csr([BASE, "*." + BASE])[0])["cached"] is False  # различни нива — може
