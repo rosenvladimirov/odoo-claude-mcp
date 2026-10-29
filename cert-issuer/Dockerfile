@@ -1,6 +1,6 @@
 # Сертификатният сървър за касите (ADR erpnet-kasi-fleet/0005).
 # ACME-то го прави lego (статичен бинарен файл от официалния образ).
-FROM goacme/lego:v4.21.0 AS lego
+FROM goacme/lego:v4.35.2 AS lego
 
 FROM python:3.12-slim
 
