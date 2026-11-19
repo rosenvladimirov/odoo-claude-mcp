@@ -250,3 +250,78 @@ def test_extra_is_renewed_on_its_own(env):
     clock.t += 61 * 86400
     iss.ensure_all()
     assert ["shop1.example-shell.space"] in acme.calls[n:] and len(acme.calls) == n + 2
+
+
+# ─── ключът за регистъра на образите (ADR odoo-k8s-cluster/0004) ──────────
+
+
+def test_registry_credential_needs_all_three(monkeypatch, tmp_path):
+    for var in ("TILL_REGISTRY", "TILL_REGISTRY_USER", "TILL_REGISTRY_PASSWORD",
+                "TILL_REGISTRY_PASSWORD_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    assert m.registry_credential() is None               # нищо не е настроено
+    monkeypatch.setenv("TILL_REGISTRY", "registry.example.net")
+    assert m.registry_credential() is None               # адрес без парола не върши работа
+    pw = tmp_path / "pw"
+    pw.write_text("tajna\n", encoding="utf-8")
+    monkeypatch.setenv("TILL_REGISTRY_PASSWORD_FILE", str(pw))
+    assert m.registry_credential() == {"registry": "registry.example.net",
+                                       "username": "till", "password": "tajna"}
+    monkeypatch.setenv("TILL_REGISTRY_PASSWORD_FILE", str(tmp_path / "nema"))
+    assert m.registry_credential() is None               # пътят лъже → никакъв ключ
+
+
+def test_the_machine_takes_the_registry_key_with_its_own_secret(env, monkeypatch, tmp_path):
+    iss, _, clock, s1, _ = env
+    monkeypatch.setenv("TILL_REGISTRY", "registry.example.net")
+    monkeypatch.setenv("TILL_REGISTRY_USER", "till")
+    pw = tmp_path / "pw"
+    pw.write_text("tajna", encoding="utf-8")
+    monkeypatch.setenv("TILL_REGISTRY_PASSWORD_FILE", str(pw))
+
+    assert iss.registry_for_till("nope")[0] == 401        # чужда тайна — нищо
+    st, body = iss.registry_for_till(s1, "203.0.113.7")
+    assert st == 200 and body["username"] == "till" and body["password"] == "tajna"
+    # тегленето е записано, за да се вижда кой кога си е взел ключа
+    assert iss.overview()["machines"]["shop1/kasa1"]["last_registry_pull"] == int(clock())
+    # сертификатните тегления не се смесват с това
+    assert iss.overview()["pulls"] == []
+
+    iss.remove_till("shop1/kasa1")
+    assert iss.registry_for_till(s1)[0] == 401            # махната машина не взема нищо
+
+
+def test_registry_is_503_until_it_is_configured(env, monkeypatch):
+    iss, _, _, s1, _ = env
+    for var in ("TILL_REGISTRY", "TILL_REGISTRY_PASSWORD", "TILL_REGISTRY_PASSWORD_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    st, body = iss.registry_for_till(s1)
+    assert st == 503 and "not configured" in body["detail"]
+
+
+def test_registry_over_http(env, monkeypatch, tmp_path):
+    iss, _, _, s1, _ = env
+    monkeypatch.setenv("TILL_REGISTRY", "registry.example.net")
+    pw = tmp_path / "pw"
+    pw.write_text("tajna", encoding="utf-8")
+    monkeypatch.setenv("TILL_REGISTRY_PASSWORD_FILE", str(pw))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), m.make_handler(iss))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+
+    def get(path, headers=None):
+        req = urllib.request.Request(url + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    try:
+        assert get("/v1/registry")[0] == 401
+        assert get("/v1/registry", {"Authorization": "Bearer nope"})[0] == 401
+        st, body = get("/v1/registry", {"Authorization": "Bearer " + s1})
+        assert st == 200 and json.loads(body)["registry"] == "registry.example.net"
+        assert get("/v1/registryX", {"Authorization": "Bearer " + s1})[0] == 404
+    finally:
+        srv.shutdown()

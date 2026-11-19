@@ -15,6 +15,10 @@
 
     GET  /v1/cert     Authorization: Bearer <тайната на машината>
                       → {"names", "chain", "key", "notAfter", "serial"}   (503, докато се издава)
+    GET  /v1/registry Authorization: Bearer <тайната на машината>
+                      → {"registry", "username", "password"}  — влизането в регистъра на
+                      образите (ADR odoo-k8s-cluster/0004). СЪЩАТА тайна: касата си взема
+                      ключа сама, нищо не се разнася по машините. 503, ако не е настроен.
     GET  /            кои машини кога са теглили (зад Access на тунела)
     GET  /healthz
 
@@ -41,7 +45,10 @@ Env: CERT_ISSUER_DATA (/data), CERT_BASE (erpnet.mcpworks.net), CLOUDFLARE_DNS_A
 ACME_SERVER (по подразбиране staging — production се пуска изрично),
 PORT (8095), CHECK_EVERY_S (21600), LAN_ZONE (lan.mcpworks.net),
 ACCESS_TEAM_DOMAIN (<екип>.cloudflareaccess.com), ACCESS_ADMIN_AUD (AUD на приложението в Access),
-ACCESS_ADMIN_CLIENT_IDS (Client ID-тата на разрешените service token-и, със запетая).
+ACCESS_ADMIN_CLIENT_IDS (Client ID-тата на разрешените service token-и, със запетая),
+TILL_REGISTRY (адресът на регистъра на образите, напр. registry.mcpworks.net — без него
+/v1/registry връща 503), TILL_REGISTRY_USER (till), TILL_REGISTRY_PASSWORD_FILE (файлът с
+паролата; или TILL_REGISTRY_PASSWORD).
 """
 
 from __future__ import annotations
@@ -452,13 +459,36 @@ class Issuer:
             body["extra"] = extra          # само на тази машина
         return 200, body
 
+    def registry_for_till(self, secret: str, address: str = "") -> tuple[int, dict]:
+        """Влизането в регистъра на образите — на машина с валидна тайна.
+
+        Тайната е същата, с която машината тегли сертификата си: един ключ на машина,
+        нищо ново за разнасяне. Теглене се записва (`last_registry_pull`), за да се
+        види в прегледа кой кога си е взел ключа.
+        """
+        with self._lock:
+            reg = self._load()
+            till = self._till_by_secret(reg, secret)
+        if not till:
+            return 401, {"detail": "unknown machine"}
+        cred = registry_credential()
+        if cred is None:
+            return 503, {"detail": "registry credential is not configured on the issuer"}
+        with self._lock:
+            reg = self._load()
+            if till in reg["tills"]:
+                reg["tills"][till]["last_registry_pull"] = int(self.now())
+                self._save(reg)
+        return 200, cred
+
     def overview(self) -> dict:
         reg, cur = self._load(), self.current()
         return {
             "names": self.wanted_names(),
             "certificate": None if cur is None else {"serial": cur["serial"], "notAfter": cur["notAfter"],
                                                      "names": cur["names"]},
-            "machines": {k: {**{x: v.get(x) for x in ("created", "last_pull", "last_serial", "last_address")},
+            "machines": {k: {**{x: v.get(x) for x in ("created", "last_pull", "last_serial", "last_address",
+                                                       "last_registry_pull")},
                              "extra": v.get("extra", []),
                              "extra_notAfter": (self.extra_of(k) or {}).get("notAfter")}
                          for k, v in sorted(reg["tills"].items())},
@@ -499,6 +529,27 @@ def lego_acme(domains: list[str]) -> tuple[bytes, bytes]:
         raise RuntimeError("ACME failed: " + tail)
     base = data / "certificates" / domains[0].replace("*", "_")  # lego кръщава по първото име
     return Path(f"{base}.crt").read_bytes(), Path(f"{base}.key").read_bytes()
+
+
+def registry_credential() -> Optional[dict]:
+    """Ключът за регистъра на образите от средата — или None, ако не е настроен.
+
+    Паролата се чете от файл (TILL_REGISTRY_PASSWORD_FILE) или от средата; никъде не
+    се логва. Не се кешира, за да стане подмяната ѝ видима без рестарт.
+    """
+    host = os.environ.get("TILL_REGISTRY", "").strip()
+    user = (os.environ.get("TILL_REGISTRY_USER") or "till").strip()
+    pw = os.environ.get("TILL_REGISTRY_PASSWORD", "")
+    pw_file = os.environ.get("TILL_REGISTRY_PASSWORD_FILE", "").strip()
+    if pw_file:
+        try:
+            pw = Path(pw_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            log.error("TILL_REGISTRY_PASSWORD_FILE %s cannot be read", pw_file)
+            return None
+    if not (host and user and pw):
+        return None
+    return {"registry": host, "username": user, "password": pw}
 
 
 # ─── HTTP ──────────────────────────────────────────────────────────────
@@ -544,12 +595,16 @@ def make_handler(issuer: Issuer, access: Optional[AccessVerifier] = None):
                 if self.path == "/":
                     return self._send(200, issuer.overview_html().encode(), "text/html; charset=utf-8")
                 return self._json(200, issuer.overview())
-            if self.path != "/v1/cert":
+            if self.path not in ("/v1/cert", "/v1/registry"):
                 return self._json(404, {"detail": "Not Found"})
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer "):
                 return self._json(401, {"detail": "missing bearer token"})
-            status, body = issuer.for_till(auth[7:].strip(), self._address())
+            secret = auth[7:].strip()
+            if self.path == "/v1/registry":
+                status, body = issuer.registry_for_till(secret, self._address())
+            else:
+                status, body = issuer.for_till(secret, self._address())
             return self._json(status, body)
 
         # ─── admin API (till-enroller, ADR-0012) ─────────────────────────
