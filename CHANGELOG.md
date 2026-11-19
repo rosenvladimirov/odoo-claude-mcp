@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.21] — 2026-11-18 — The TOTP code survives the way from the phone to the tool call
+
+### Changed
+- The accepted TOTP step window is **±2** instead of ±1, in one place (`totp_core.WINDOW`, which
+  `admin_ui` already used by default and `server._TOTP_WINDOW` now reads), and it is tunable with
+  `MCP_TOTP_WINDOW` (never below 1). A code is therefore good for about 2,5 minutes.
+  Why: measured on 18.11.2026, the audit of profile `rosen` held **606 successes against 66 failures,
+  every one of them `invalid_code` — zero `replay`, zero `locked`**, while the gateway clock was
+  NTP-synced and only one secret existed. With ±1 a code lives 60–90 s, which the path
+  phone → chat → model answer → tool call regularly exceeds. Replay protection does not depend on the
+  window: a step already used cannot be used again (`last_step`), so the wider window costs 60 s more
+  life for an observed code and nothing else.
+
+### Fixed
+- A session authenticated by the unified-auth headers now gets the connection it logged in WITH as its
+  active one. Until now only the `identify` paths activated a connection, so a header-authenticated
+  session answered `MCP_NO_CONNECTION` on every Odoo tool until it called `user_connection_activate`
+  (measured 18.11.2026 on the live gateway). Only a descriptor is stored — no secrets and no XMLRPC in
+  the session path; `_conn()` rehydrates it from the principal's `connections.json` on first use, an
+  unusable alias refuses exactly as before, and a connection the session already chose is never
+  overwritten.
+
 ## [3.3.20] — 2026-10-22 — Work timers of o-experts in odoo_timesheet_timer
 
 ### Added

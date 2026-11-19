@@ -13,7 +13,7 @@ Supports:
 
 Transport: Streamable HTTP (recommended) or SSE/HTTP fallback
 """
-__version__ = "3.3.20"
+__version__ = "3.3.21"
 
 import asyncio
 import hmac
@@ -2420,6 +2420,32 @@ def _sm_teardown(kind: str, key, obj) -> None:
     # _tg_maybe_disconnect) because Centrifugo push must survive session loss.
 
 
+def _unified_auth_default_connection(skey: str, caller: dict | None) -> None:
+    """Make the connection the caller authenticated WITH the session's active one.
+
+    The identify paths activate a connection; unified-auth did not, so every
+    header-authenticated session had to call `user_connection_activate` before
+    any Odoo tool could run (MCP_NO_CONNECTION otherwise) — measured 18.11.2026,
+    see ADR mcp-admin-totp/0005. Only a DESCRIPTOR is written here: no secrets,
+    no XMLRPC in the session path. `_conn()` rehydrates it from the principal's
+    connections.json on first use ('user_profile' is the only rehydratable
+    source), and an unusable alias refuses exactly as before. A connection the
+    session has already chosen is never overwritten.
+    """
+    alias = (caller or {}).get("alias")
+    user = (caller or {}).get("mcp_user")
+    if not user or not alias or alias == "?":
+        return
+    try:
+        if session_store_inst.get_state(skey, "connection", "active"):
+            return
+        session_store_inst.set_state(skey, "connection", "active", {
+            "source": "user_profile", "user": user, "alias": alias,
+        })
+    except Exception as e:  # noqa: BLE001 — a missing default must not fail the request
+        logger.warning(f"[SESSION] unified-auth default connection failed for {skey}: {e}")
+
+
 async def resolve_session_context() -> "SessionContext":
     """Resolve (or establish) the session row for the running MCP request.
 
@@ -2483,6 +2509,8 @@ async def resolve_session_context() -> "SessionContext":
         )
         if row is None:
             raise _sm_error("MCP_SESSION_ORPHANED")
+        if caller:
+            _unified_auth_default_connection(skey, caller)
     else:
         store.touch(skey)
         if caller:
@@ -2490,6 +2518,7 @@ async def resolve_session_context() -> "SessionContext":
                 store.bind_principal(skey, caller["mcp_user"], "unified_auth",
                                      auth_fp=_auth_fingerprint(raw_headers))
                 row = store.resolve(skey) or row
+                _unified_auth_default_connection(skey, caller)
             elif row.principal != caller["mcp_user"]:
                 store.mark_orphaned(skey, "principal_mismatch")
                 raise _sm_error("MCP_SESSION_PRINCIPAL_MISMATCH")
@@ -2992,7 +3021,11 @@ TOTP_PENDING_NS = "web"            # session_state namespace for the pending int
 TOTP_PENDING_KEY = "totp_pending"
 _TOTP_STEP = 30                    # seconds per RFC 6238 step
 _TOTP_DIGITS = 6
-_TOTP_WINDOW = 1                   # accept ±1 step for clock skew
+# Accepted step window — one source of truth in totp_core (admin_ui uses its
+# default too). ±2 by default so a code survives the phone → chat → model →
+# tool-call delay; override with MCP_TOTP_WINDOW. Replay stays blocked by
+# `last_step`, so a wider window does not allow reusing a code.
+_TOTP_WINDOW = totp_core.WINDOW
 _TOTP_MAX_FAILS = 5               # consecutive fails per principal before lockout
 _TOTP_LOCKOUT_S = 300
 _totp_attempts: dict = {}          # principal -> {"fails": int, "until": float}

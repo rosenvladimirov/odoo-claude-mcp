@@ -30,9 +30,11 @@ def srv(tmp_path, monkeypatch):
 
 
 def _wrong_code(server, secret: str) -> str:
-    """A 6-digit code guaranteed NOT to match the current ±1 window."""
+    """A 6-digit code guaranteed NOT to match the configured window."""
     now_step = int(time.time()) // server._TOTP_STEP
-    valid = {server._totp_code(secret, now_step + w) for w in (-1, 0, 1)}
+    w = server._TOTP_WINDOW
+    # One step of slack on each side: the window may roll while the test runs.
+    valid = {server._totp_code(secret, now_step + k) for k in range(-w - 1, w + 2)}
     for cand in ("000000", "111111", "222222", "999999", "123456"):
         if cand not in valid:
             return cand
@@ -49,14 +51,36 @@ def test_code_roundtrip_and_window(srv):
     # exact step verifies
     ok, matched = srv._totp_verify_secret(secret, code, at=step * srv._TOTP_STEP)
     assert ok and matched == step
-    # ±1 step within window
-    prev = srv._totp_code(secret, step - 1)
-    ok, _ = srv._totp_verify_secret(secret, prev, at=step * srv._TOTP_STEP)
-    assert ok
-    # 2 steps away → outside window → rejected
-    far = srv._totp_code(secret, step - 2)
-    ok, _ = srv._totp_verify_secret(secret, far, at=step * srv._TOTP_STEP)
-    assert not ok
+    # every step inside the configured window verifies (both directions)
+    for k in range(-srv._TOTP_WINDOW, srv._TOTP_WINDOW + 1):
+        near = srv._totp_code(secret, step + k)
+        ok, matched = srv._totp_verify_secret(secret, near, at=step * srv._TOTP_STEP)
+        assert ok and matched == step + k, f"step offset {k} should verify"
+    # one step beyond the window → rejected
+    for k in (-(srv._TOTP_WINDOW + 1), srv._TOTP_WINDOW + 1):
+        far = srv._totp_code(secret, step + k)
+        ok, _ = srv._totp_verify_secret(secret, far, at=step * srv._TOTP_STEP)
+        assert not ok, f"step offset {k} is outside the window and must be refused"
+
+
+def test_window_is_two_steps_and_configurable(srv, monkeypatch):
+    """±2 by default (a code survives ~2,5 min); MCP_TOTP_WINDOW overrides it.
+
+    Measured 18.11.2026: with ±1 the audit held 66 `invalid_code` against 606
+    successes — the code expired on the way from the phone to the tool call.
+    """
+    import importlib
+    import totp_core
+    assert srv._TOTP_WINDOW == 2 == totp_core.WINDOW
+    monkeypatch.setenv("MCP_TOTP_WINDOW", "1")
+    importlib.reload(totp_core)
+    assert totp_core.WINDOW == 1
+    monkeypatch.setenv("MCP_TOTP_WINDOW", "0")       # безсмислено → долната граница
+    importlib.reload(totp_core)
+    assert totp_core.WINDOW == 1
+    monkeypatch.delenv("MCP_TOTP_WINDOW")
+    importlib.reload(totp_core)
+    assert totp_core.WINDOW == 2
 
 
 def test_malformed_code_rejected(srv):
