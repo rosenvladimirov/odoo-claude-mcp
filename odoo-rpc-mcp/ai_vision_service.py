@@ -131,6 +131,10 @@ def choose_model_for_document(
     return MODEL_SCAN, doc
 
 
+#: Таванът на отговора — и за страниците, и за повторния опит при отрязан JSON.
+MAX_TOKENS_CAP = 16000
+
+
 def max_tokens_for(pages: int) -> int:
     """Таванът на отговора според страниците.
 
@@ -141,7 +145,72 @@ def max_tokens_for(pages: int) -> int:
     >>> max_tokens_for(1), max_tokens_for(8), max_tokens_for(50)
     (2000, 12500, 16000)
     """
-    return min(16000, 2000 + 1500 * max(0, int(pages or 1) - 1))
+    return min(MAX_TOKENS_CAP, 2000 + 1500 * max(0, int(pages or 1) - 1))
+
+
+# ─── Неразчетим изход и резервен опит ─────────────────────
+#
+# Теолино, 11.12.2026: едностранични фактури с 16–19 реда — Haiku 5.5 при
+# 2000 токена реже JSON-а („Unterminated string“, „Expecting ',' delimiter“),
+# endpoint-ът връщаше 502, а Odoo приема 502 за временна грешка и повтаря до
+# 12 пъти — всеки път платено обаждане със същия резултат.
+
+#: error_kind на резултат, чийто текст не е JSON обект (отрязан или развален).
+UNPARSEABLE = "unparseable_model_output"
+#: error_kind на грешка нагоре по веригата (HTTP от Anthropic, мрежа).
+UPSTREAM = "upstream"
+
+
+def parse_model_json(raw_text: str) -> dict:
+    """JSON обектът от текста на модела.
+
+    Търпи markdown ограда, увод преди „{“ и текст след затварящата „}“ —
+    raw_decode чете първия цял обект и спира. Липсващ или незатворен обект →
+    json.JSONDecodeError (ValueError).
+    """
+    text = (raw_text or "").strip()
+    start = text.find("{")
+    if start < 0:
+        raise json.JSONDecodeError("No JSON object in model output", text, 0)
+    obj, _end = json.JSONDecoder().raw_decode(text, start)
+    if not isinstance(obj, dict):
+        raise json.JSONDecodeError("Model output is not a JSON object", text, start)
+    return obj
+
+
+def stronger_model(model: str | None) -> str | None:
+    """Следващият по сила модел от настроените (Haiku → Sonnet → Opus); None над Opus."""
+    name = (model or "").lower()
+    if "haiku" in name:
+        nxt = MODEL_SCAN
+    elif "sonnet" in name:
+        nxt = MODEL_POOR_SCAN
+    else:
+        return None
+    return nxt if nxt and nxt != model else None
+
+
+def fallback_for_unparseable(
+    model: str, max_tokens: int, stop_reason: str | None,
+) -> tuple[str, int] | None:
+    """(модел, max_tokens) за единствения повторен опит, или None — без повторение.
+
+    - отрязан на тавана (stop_reason == "max_tokens") → същият модел с
+      MAX_TOKENS_CAP: причината е дължината, не моделът, а таванът е само
+      горна граница — плаща се изписаното;
+    - отрязан, но вече на MAX_TOKENS_CAP → няма смисъл: по-силният модел
+      изписва същия JSON;
+    - развален JSON без отрязване (или без stop_reason, напр. през gateway) →
+      по-силният модел, също с MAX_TOKENS_CAP; над Opus няма накъде.
+    """
+    if stop_reason == "max_tokens":
+        if (max_tokens or 0) < MAX_TOKENS_CAP:
+            return model, MAX_TOKENS_CAP
+        return None
+    nxt = stronger_model(model)
+    if nxt:
+        return nxt, MAX_TOKENS_CAP
+    return None
 
 
 def count_pdf_pages(pdf_bytes: bytes) -> int:
@@ -748,6 +817,12 @@ class ExtractionResult:
     field_confidence: dict[str, float] = field(default_factory=dict)
     raw_response: dict | None = field(default=None, repr=False)
     error_message: str | None = None
+    # UNPARSEABLE | UPSTREAM | None — по него endpoint-ът избира 422 или 502
+    error_kind: str | None = None
+    stop_reason: str | None = None
+    output_chars: int = 0
+    max_tokens: int = 0
+    doc_class: dict = field(default_factory=dict)
 
     def to_log_kwargs(self) -> dict:
         """Shape for ai_usage_log.log_extraction()."""
@@ -787,6 +862,24 @@ def _extract_field_confidence(extracted: dict) -> dict[str, float]:
     return out
 
 
+#: Суфиксът на prompt_version, когато подканата носи кой е купувачът.
+SELLER_HINT_SUFFIX = "+seller_hint"
+
+
+def _seller_hint_messages(buyer_vat: str) -> list[dict]:
+    """Двойката user→assistant, която казва, че buyer_vat е НАШАТА фирма (купувачът)."""
+    return [
+        {"role": "user", "content": [{"type": "text", "text":
+            "IMPORTANT: VAT " + buyer_vat + " belongs to the BUYER/RECIPIENT "
+            "(получател). Set partner_name and partner_vat to the "
+            "SELLER/ISSUER (продавач) who ISSUED this document. "
+            "If the PDF contains multiple invoices extract only the first one. "
+            "Return ONLY the JSON object, no explanation, no markdown fences."}]},
+        {"role": "assistant", "content":
+            "Understood - I will extract the seller/issuer as partner_name/partner_vat."},
+    ]
+
+
 def extract_invoice(
     *,
     file_bytes: bytes,
@@ -802,6 +895,7 @@ def extract_invoice(
     model_override: str | None = None,
     few_shot_examples: list[dict] | None = None,
     partner_account_hints: list[dict] | None = None,
+    buyer_vat: str | None = None,
 ) -> ExtractionResult:
     """Call Anthropic Vision, parse JSON, return structured result.
 
@@ -810,12 +904,14 @@ def extract_invoice(
 
     `api_key` — tenant-specific Anthropic API key (from Workspace).
 
+    `buyer_vat` — ДДС номерът на нашата фирма: подканата казва, че тя е
+    купувачът, а partner_* е продавачът (бившият „бърз път“ на extract-raw).
+
     Returns ExtractionResult. Does NOT log — caller logs via
     ai_usage_log.log_extraction(**result.to_log_kwargs()).
     """
     t0 = time.monotonic()
     pages = count_pdf_pages(file_bytes) if mimetype == "application/pdf" else 1
-    size_bytes = len(file_bytes)
     max_tokens = max_tokens or max_tokens_for(pages)
 
     routed, doc_class = choose_model_for_document(
@@ -830,6 +926,12 @@ def extract_invoice(
         few_shot_examples=few_shot_examples,
         partner_account_hints=partner_account_hints,
     )
+    if buyer_vat:
+        # подсказката влиза точно преди документа (последното съобщение)
+        messages = messages[:-1] + _seller_hint_messages(buyer_vat) + [messages[-1]]
+        prompt_label = prompt_version + SELLER_HINT_SUFFIX
+    else:
+        prompt_label = prompt_version
 
     url = f"{base_url.rstrip('/')}/v1/messages"
     payload = {
@@ -843,6 +945,8 @@ def extract_invoice(
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
+    common = {"model": model, "pages": pages, "prompt_version": prompt_label,
+              "max_tokens": max_tokens, "doc_class": doc_class}
 
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -852,49 +956,49 @@ def extract_invoice(
         if resp.status_code != 200:
             return ExtractionResult(
                 state="error",
-                model=model,
-                pages=pages,
                 duration_ms=duration_ms,
                 error_message=f"HTTP {resp.status_code}: {resp.text[:400]}",
-                prompt_version=prompt_version,
+                error_kind=UPSTREAM,
+                **common,
             )
 
         data = resp.json()
         usage = data.get("usage", {}) or {}
+        stop_reason = data.get("stop_reason")
         text_parts = [
             b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
         ]
         raw_text = "".join(text_parts).strip()
-
-        # Strip optional markdown fence if model disobeys
-        if raw_text.startswith("```"):
-            raw_text = raw_text.strip("`")
-            if raw_text.lower().startswith("json"):
-                raw_text = raw_text[4:].strip()
+        cost_usd_mc = compute_cost_usd_millicents(model, usage)
+        cost_eur_mc = usd_millicents_to_eur_millicents(cost_usd_mc, eur_usd)
+        tokens = {
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
+            "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
+            "cost_usd_millicents": cost_usd_mc,
+            "cost_eur_millicents": cost_eur_mc,
+        }
 
         try:
-            extracted = json.loads(raw_text)
+            extracted = parse_model_json(raw_text)
         except json.JSONDecodeError as e:
+            # Платено е, но е неизползваемо: повторение със същите условия
+            # дава същото — затова отделен вид грешка (422, не 502).
             return ExtractionResult(
                 state="error",
-                model=model,
-                pages=pages,
                 duration_ms=duration_ms,
-                input_tokens=usage.get("input_tokens", 0),
-                output_tokens=usage.get("output_tokens", 0),
-                cache_read_tokens=usage.get("cache_read_input_tokens", 0),
-                cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
-                cost_usd_millicents=compute_cost_usd_millicents(model, usage),
-                cost_eur_millicents=usd_millicents_to_eur_millicents(
-                    compute_cost_usd_millicents(model, usage), eur_usd
-                ),
                 error_message=(
                     f"Model output cut at max_tokens={max_tokens} ({pages} pages) — "
                     f"the invoice is too long for one pass"
-                    if data.get("stop_reason") == "max_tokens"
+                    if stop_reason == "max_tokens"
                     else f"Invalid JSON from model: {e}. Head: {raw_text[:200]}"),
+                error_kind=UNPARSEABLE,
+                stop_reason=stop_reason,
+                output_chars=len(raw_text),
                 raw_response=data,
-                prompt_version=prompt_version,
+                **tokens,
+                **common,
             )
 
         # Cache hit detection — large cache_read portion and no cache_creation
@@ -904,42 +1008,82 @@ def extract_invoice(
             and usage.get("input_tokens", 0) < 200
         )
 
-        cost_usd_mc = compute_cost_usd_millicents(model, usage)
-        cost_eur_mc = usd_millicents_to_eur_millicents(cost_usd_mc, eur_usd)
-
         return ExtractionResult(
             state="cached" if is_cached else "success",
-            model=model,
-            pages=pages,
             duration_ms=duration_ms,
-            input_tokens=usage.get("input_tokens", 0),
-            output_tokens=usage.get("output_tokens", 0),
-            cache_read_tokens=usage.get("cache_read_input_tokens", 0),
-            cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
-            cost_usd_millicents=cost_usd_mc,
-            cost_eur_millicents=cost_eur_mc,
-            prompt_version=prompt_version,
             extracted_data=extracted,
             field_confidence=_extract_field_confidence(extracted),
             raw_response=data,
+            stop_reason=stop_reason,
+            output_chars=len(raw_text),
+            **tokens,
+            **common,
         )
 
     except httpx.HTTPError as e:
         return ExtractionResult(
             state="error",
-            model=model,
-            pages=pages,
             duration_ms=int((time.monotonic() - t0) * 1000),
             error_message=f"{type(e).__name__}: {e}",
-            prompt_version=prompt_version,
+            error_kind=UPSTREAM,
+            **common,
         )
     except Exception as e:  # noqa: BLE001 — want to log any surprise
         logger.exception("Vision extractor unexpected failure")
         return ExtractionResult(
             state="error",
-            model=model,
-            pages=pages,
             duration_ms=int((time.monotonic() - t0) * 1000),
             error_message=f"{type(e).__name__}: {e}",
-            prompt_version=prompt_version,
+            **common,
         )
+
+
+def extract_with_fallback(
+    call,
+    *,
+    model: str | None = None,
+    budget_s: float = 110.0,
+    min_retry_s: float = 20.0,
+    clock=time.monotonic,
+) -> list[ExtractionResult]:
+    """Опит → при неразчетим JSON най-много един повторен опит.
+
+    `call(model, max_tokens, timeout) -> ExtractionResult` прави едно обаждане
+    (model/max_tokens None = по подразбиране). Повторението следва
+    fallback_for_unparseable и тръгва само ако в `budget_s` остават поне
+    `min_retry_s` секунди: Odoo чака 120 s и при изтичане го брои за паднал
+    MCP — пак би повторил, а платеното обаждане тук би текло напразно.
+
+    Връща всички опити; последният е резултатът.
+    """
+    t0 = clock()
+    first = call(model, None, budget_s)
+    attempts = [first]
+    _log_attempt(first, 1)
+    if first.state != "error" or first.error_kind != UNPARSEABLE:
+        return attempts
+    plan = fallback_for_unparseable(first.model, first.max_tokens, first.stop_reason)
+    if not plan:
+        logger.warning("extract: no fallback for %s (stop_reason=%s, max_tokens=%s)",
+                       first.model, first.stop_reason, first.max_tokens)
+        return attempts
+    remaining = budget_s - (clock() - t0)
+    if remaining < min_retry_s:
+        logger.warning("extract: fallback to %s skipped — %.0f s left of %.0f s",
+                       plan[0], remaining, budget_s)
+        return attempts
+    second = call(plan[0], plan[1], remaining)
+    attempts.append(second)
+    _log_attempt(second, 2)
+    return attempts
+
+
+def _log_attempt(res: ExtractionResult, n: int) -> None:
+    """Един ред в лога на опит: модел, stop_reason, дължина на изхода."""
+    lvl = logging.INFO if res.state != "error" else logging.WARNING
+    logger.log(lvl, "extract attempt %d: state=%s kind=%s model=%s stop_reason=%s "
+               "output_chars=%d output_tokens=%d max_tokens=%d pages=%d %d ms%s",
+               n, res.state, res.error_kind, res.model, res.stop_reason,
+               res.output_chars, res.output_tokens, res.max_tokens, res.pages,
+               res.duration_ms,
+               (": " + (res.error_message or "")[:300]) if res.state == "error" else "")

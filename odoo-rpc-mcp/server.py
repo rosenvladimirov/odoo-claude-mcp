@@ -13,7 +13,7 @@ Supports:
 
 Transport: Streamable HTTP (recommended) or SSE/HTTP fallback
 """
-__version__ = "3.3.21"
+__version__ = "3.3.22"
 
 import asyncio
 import hmac
@@ -3026,6 +3026,13 @@ _TOTP_DIGITS = 6
 # tool-call delay; override with MCP_TOTP_WINDOW. Replay stays blocked by
 # `last_step`, so a wider window does not allow reusing a code.
 _TOTP_WINDOW = totp_core.WINDOW
+
+# /api/ai/extract-raw: колко секунди общо за модела (с резервния опит). Odoo
+# (l10n_bg_ai_invoice_glue) чака 120 s и при изтичане го брои за паднал MCP.
+try:
+    _EXTRACT_RAW_BUDGET_S = float(os.environ.get("MCP_EXTRACT_RAW_BUDGET_S", "110"))
+except ValueError:
+    _EXTRACT_RAW_BUDGET_S = 110.0
 _TOTP_MAX_FAILS = 5               # consecutive fails per principal before lockout
 _TOTP_LOCKOUT_S = 300
 _totp_attempts: dict = {}          # principal -> {"fails": int, "until": float}
@@ -12870,98 +12877,91 @@ def create_app():
                             source="odoo_extract_raw", **kw)
                     except Exception as _lexc:  # noqa: BLE001 — дневникът не спира разчитането
                         logger.warning("extract-raw: usage log failed: %s", _lexc)
-                if _company_vat:
-                    import ai_vision_service as _vis, httpx as _hx, time as _tm, json as _js2, base64 as _b64h
-                    _t0 = _tm.monotonic()
-                    _pages = _vis.count_pdf_pages(_file_bytes) if _mimetype == "application/pdf" else 1
-                    # Моделът според документа: чист PDF / скан / лош скан (doc_quality)
-                    _model, _doc_class = _vis.choose_model_for_document(
-                        _file_bytes, _mimetype, pages=_pages)
-                    # Model override from the caller (Odoo: company.ai_invoice_model_id
-                    # → Settings → MCP Server → AI Invoice Model). Empty = auto-route.
-                    _model_ovr = (_body.get("model") or "").strip()
-                    if _model_ovr:
-                        _model = _model_ovr
-                    _sys, _msgs = _vis.build_messages(
-                        file_b64=_b64h.b64encode(_file_bytes).decode(), mimetype=_mimetype)
-                    _hint_u = {"role": "user", "content": [{"type": "text", "text":
-                        "IMPORTANT: VAT " + _company_vat + " belongs to the BUYER/RECIPIENT "
-                        "(\u043f\u043e\u043b\u0443\u0447\u0430\u0442\u0435\u043b). Set partner_name and partner_vat to the "
-                        "SELLER/ISSUER (\u043f\u0440\u043e\u0434\u0430\u0432\u0430\u0447) who ISSUED this document. "
-                        "If the PDF contains multiple invoices extract only the first one. "
-                        "Return ONLY the JSON object, no explanation, no markdown fences."}]}
-                    _hint_a = {"role": "assistant", "content":
-                        "Understood - I will extract the seller/issuer as partner_name/partner_vat."}
-                    _msgs = _msgs[:-1] + [_hint_u, _hint_a] + [_msgs[-1]]
-                    _url2 = _base_url.rstrip('/') + '/v1/messages'
-                    _hdrs2 = {"x-api-key": _api_key, "anthropic-version": "2023-06-01",
-                              "content-type": "application/json"}
+
+                def _log_raw_attempt(kw, n):
+                    # междинен (неуспешен, но платен) опит — без move_id, за да не заеме
+                    # единствения ред на фактурата в ai_usage_log
                     try:
-                        with _hx.Client(timeout=120) as _hc:
-                            _resp2 = _hc.post(_url2, json={"model": _model,
-                                "max_tokens": _vis.max_tokens_for(_pages),
-                                "system": _sys, "messages": _msgs}, headers=_hdrs2)
-                        _dur2 = int((_tm.monotonic() - _t0) * 1000)
-                        if _resp2.status_code == 200:
-                            _d2 = _resp2.json()
-                            _raw2 = "".join(b.get("text","") for b in _d2.get("content",[])
-                                            if b.get("type")=="text").strip()
-                            import re as _re2
-                            _jm = _re2.search(r'```(?:json)?\s*(\{.*?\})\s*```', _raw2, _re2.DOTALL)
-                            if _jm:
-                                _raw2 = _jm.group(1)
-                            else:
-                                _ji = _raw2.find("{")
-                                if _ji > 0:
-                                    _raw2 = _raw2[_ji:]
-                            _ext2 = _js2.loads(_raw2)
-                            _fc2 = _ext2.pop("_confidence", {})
-                            # продавачът не може да е нашата фирма (както в резервния път по-долу)
-                            _own2 = _company_vat.upper().removeprefix("BG")
-                            _got2 = (_ext2.get("partner_vat") or "").strip().upper().removeprefix("BG")
-                            if _own2 and _got2 and _got2 == _own2:
-                                _ext2["partner_vat"] = None
-                                _ext2["partner_name"] = None
-                            _u2 = _d2.get("usage", {}) or {}
-                            _usd2 = _vis.compute_cost_usd_millicents(_model, _u2)
-                            _log_raw(model=_model, state="success",
-                                     input_tokens=_u2.get("input_tokens", 0),
-                                     output_tokens=_u2.get("output_tokens", 0),
-                                     cache_read_tokens=_u2.get("cache_read_input_tokens", 0),
-                                     cache_creation_tokens=_u2.get("cache_creation_input_tokens", 0),
-                                     cost_millicents=_vis.usd_millicents_to_eur_millicents(_usd2, _vis.DEFAULT_EUR_USD),
-                                     cost_usd_millicents=_usd2, pages=_pages, duration_ms=_dur2,
-                                     prompt_version=_vis.DEFAULT_PROMPT_VERSION + "+seller_hint")
-                            _r = _JSONResp({"state": "success", "model": _model, "pages": _pages,
-                                "duration_ms": _dur2, "prompt_version": _vis.DEFAULT_PROMPT_VERSION + "+seller_hint",
-                                "data": _ext2, "field_confidence": _fc2, "doc_class": _doc_class,
-                                "cost_eur_millicents": _vis.usd_millicents_to_eur_millicents(_usd2, _vis.DEFAULT_EUR_USD)})
-                            await _r(scope, receive, send)
-                            return
-                    except Exception as _exc2:
-                        # не тихо: защо бързият път не мина (напр. отрязан JSON)
-                        logger.warning("extract-raw: fast path failed (%s pages, %s): %s",
-                                       _pages, _model, _exc2)
-                _result = ai_vision_service.extract_invoice(
-                    file_bytes=_file_bytes, mimetype=_mimetype, api_key=_api_key, base_url=_base_url,
-                )
+                        ai_usage_log.log_extraction(
+                            tenant_code=_tenant_code,
+                            odoo_url=(_body.get("odoo_url") or "")[:200],
+                            odoo_db=(_body.get("odoo_db") or "")[:100],
+                            move_id=None,
+                            attachment_id=_body.get("attachment_id") or None,
+                            source="odoo_extract_raw",
+                            extra={"move_id": _body.get("move_id") or None, "attempt": n},
+                            **kw)
+                    except Exception as _lexc:  # noqa: BLE001
+                        logger.warning("extract-raw: usage log (attempt %s) failed: %s", n, _lexc)
+                # Моделът: от Odoo (company.ai_invoice_model_id → Settings → MCP Server →
+                # AI Invoice Model) или, ако е празно, според документа (doc_quality).
+                # Нашият ДДС номер влиза в подканата — partner_* е продавачът.
+                _model_ovr = (_body.get("model") or "").strip() or None
+
+                def _call(model, max_tokens, timeout):
+                    return ai_vision_service.extract_invoice(
+                        file_bytes=_file_bytes, mimetype=_mimetype,
+                        api_key=_api_key, base_url=_base_url,
+                        timeout=timeout, max_tokens=max_tokens,
+                        model_override=model, buyer_vat=_company_vat or None)
+
+                # Неразчетим JSON (напр. отрязан на max_tokens) → един повторен опит
+                # с по-висок таван или по-силен модел; бюджетът е под 120-те секунди,
+                # които Odoo чака.
+                _attempts = ai_vision_service.extract_with_fallback(
+                    _call, model=_model_ovr, budget_s=_EXTRACT_RAW_BUDGET_S)
+                _result = _attempts[-1]
+                # Продавачът не може да е нашата фирма.
                 if _company_vat and _result.state in ("success", "cached") and _result.extracted_data:
-                    _ext_v = (_result.extracted_data.get("partner_vat") or "").strip()
-                    _own_d = _company_vat.lstrip("BG").lstrip("bg")
-                    _ext_d = _ext_v.lstrip("BG").lstrip("bg")
+                    _own_d = _company_vat.upper().removeprefix("BG")
+                    _ext_d = (_result.extracted_data.get("partner_vat") or "").strip().upper().removeprefix("BG")
                     if _own_d and _ext_d and _ext_d == _own_d:
                         _result.extracted_data["partner_vat"] = None
                         _result.extracted_data["partner_name"] = None
+                # Всеки опит е платен. Уникалният ключ (tenant, move_id) пази един ред
+                # на фактура — той е за крайния резултат; междинните опити се пишат
+                # без move_id, а фактурата е в extra.
+                for _n, _att in enumerate(_attempts[:-1], 1):
+                    _kw = _att.to_log_kwargs()
+                    _kw["billed"] = False
+                    _log_raw_attempt(_kw, _n)
                 _log_raw(**_result.to_log_kwargs())
-                if _result.state == "error":
-                    _r = _JSONResp({"error": _result.error_message or "extraction failed"}, status_code=502)
-                else:
+                if _result.state != "error":
+                    # _confidence е в field_confidence — не и в данните (както досега)
+                    _data = dict(_result.extracted_data or {})
+                    _data.pop("_confidence", None)
                     _r = _JSONResp({
                         "state": _result.state, "model": _result.model, "pages": _result.pages,
                         "duration_ms": _result.duration_ms, "prompt_version": _result.prompt_version,
-                        "data": _result.extracted_data, "field_confidence": _result.field_confidence,
-                        "cost_eur_millicents": _result.cost_eur_millicents,
+                        "data": _data, "field_confidence": _result.field_confidence,
+                        "doc_class": _result.doc_class, "attempts": len(_attempts),
+                        "cost_eur_millicents": sum(a.cost_eur_millicents for a in _attempts),
                     })
+                elif _result.error_kind == ai_vision_service.UNPARSEABLE:
+                    # Неповторяемо: моделът е отговорил, но не с JSON и резервният опит
+                    # не помогна. 422 — Odoo не го брои за временно и маркира фактурата
+                    # за преглед, вместо да плаща още 12 еднакви опита. Без суровия
+                    # текст на модела в тялото — той е в лога.
+                    _r = _JSONResp({
+                        "error": ai_vision_service.UNPARSEABLE,
+                        "message": ("The model did not return valid JSON for this document "
+                                    "(stop_reason=%s, %d chars, %d attempt(s)); "
+                                    "check the bill manually." % (
+                                        _result.stop_reason, _result.output_chars,
+                                        len(_attempts))),
+                        "model": _result.model, "pages": _result.pages,
+                        "stop_reason": _result.stop_reason,
+                        "output_chars": _result.output_chars,
+                        "max_tokens": _result.max_tokens,
+                        "attempts": [{"model": a.model, "max_tokens": a.max_tokens,
+                                      "stop_reason": a.stop_reason,
+                                      "output_chars": a.output_chars,
+                                      "output_tokens": a.output_tokens}
+                                     for a in _attempts],
+                    }, status_code=422)
+                else:
+                    # Нагоре по веригата (HTTP от Anthropic, мрежа) — временно, 502.
+                    _r = _JSONResp({"error": _result.error_message or "extraction failed"}, status_code=502)
             except Exception as _ex:
                 _r = _JSONResp({"error": str(_ex)}, status_code=500)
             await _r(scope, receive, send)

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.22] — 2026-12-11 — An unreadable model answer is not a gateway error
+
+### Fixed
+- `POST /api/ai/extract-raw` answered **502** when the model returned text that is not a JSON object
+  (logs of 11.12.2026: one-page bills with 16–19 lines, `claude-haiku-5-5`, `Unterminated string`,
+  `Expecting ',' delimiter`, `Expecting value` — the answer was cut at `max_tokens` 2000). Odoo
+  (`l10n_bg_ai_invoice_glue`) treats 502 as transient and retried up to 12 times, ~5 min apart, and
+  every retry made the same paid calls twice (the "fast path" and then the identical fallback path).
+  Now an unreadable answer gets **one** more attempt: cut at `max_tokens` → the same model with the
+  16 000 cap; malformed otherwise → the next stronger configured model (`AI_MODEL_SCAN`,
+  `AI_MODEL_POOR_SCAN`). The retry runs only if at least 20 s remain of a 110 s budget
+  (`MCP_EXTRACT_RAW_BUDGET_S`), because Odoo waits 120 s and counts a timeout as "MCP unreachable".
+  If that fails too the endpoint answers **422** `{"error": "unparseable_model_output", ...}` — not
+  transient for Odoo, the bill goes to review. 502 stays for real upstream/network errors only.
+
+### Changed
+- One code path: the seller hint (our VAT is the buyer) moved into `ai_vision_service.extract_invoice`
+  (`buyer_vat=`), so the endpoint no longer keeps its own copy of the HTTP call and JSON parsing.
+  `parse_model_json` tolerates a fence, a preface and trailing text. Each attempt logs `stop_reason`,
+  output length, output tokens and `max_tokens`. A failed attempt that was followed by another one is
+  written to `ai_usage_log` without `move_id` (the move is in `extra`), so it does not take the move's
+  single unique row. The 200 response also carries `attempts`, and `cost_eur_millicents` is the sum.
+
 ## [3.3.21] — 2026-11-18 — The TOTP code survives the way from the phone to the tool call
 
 ### Changed
